@@ -196,7 +196,11 @@ fn serve(args: &[String]) {
             let shutdown = async move {
                 let _ = stop.wait_for(|s| *s).await;
             };
-            servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, routes.clone()).with_graceful_shutdown(shutdown)));
+            // ConnectInfo lets /metrics skip the bearer check on loopback.
+            servers.spawn(std::future::IntoFuture::into_future(
+                axum::serve(l, routes.clone().into_make_service_with_connect_info::<std::net::SocketAddr>())
+                    .with_graceful_shutdown(shutdown),
+            ));
         }
         while let Some(r) = servers.join_next().await {
             r.expect("server task").expect("server");

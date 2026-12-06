@@ -1,4 +1,4 @@
-//! OpenAI-compatible HTTP server: /v1/models, /v1/chat/completions (streaming and not), /health.
+//! OpenAI-compatible HTTP server: /v1/models, /v1/chat/completions (streaming and not), /health, /metrics.
 //!
 //! Requests are rendered with the publisher's chat encoding the way the kit's SGLang does it (tools
 //! hosted on a leading system message, effort tiers from chat_template_kwargs or reasoning_effort),
@@ -14,7 +14,7 @@ use crate::pyjson::truthy;
 use crate::session::SessionTable;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -23,7 +23,8 @@ use axum::Router;
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -178,6 +179,11 @@ pub struct App {
     sessions: Mutex<SessionTable>,
     think_end_id: Option<u32>,
     counter: AtomicU64,
+    prompt_tokens_total: AtomicU64,
+    generation_tokens_total: AtomicU64,
+    requests_total: AtomicU64,
+    requests_running: AtomicI64,
+    requests_waiting: AtomicI64,
 }
 
 impl App {
@@ -195,6 +201,11 @@ impl App {
             sessions: Mutex::new(SessionTable::new(256, 16 << 20)),
             think_end_id,
             counter: AtomicU64::new(0),
+            prompt_tokens_total: AtomicU64::new(0),
+            generation_tokens_total: AtomicU64::new(0),
+            requests_total: AtomicU64::new(0),
+            requests_running: AtomicI64::new(0),
+            requests_waiting: AtomicI64::new(0),
         })
     }
 
@@ -241,6 +252,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/models/{id}", get(model_by_id))
         .route("/v1/chat/completions", post(chat))
+        .route("/metrics", get(metrics))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed);
     body_limit(routes, max_body).with_state(app)
@@ -1226,6 +1238,7 @@ impl Gen {
             };
             match ev {
                 EngineEvent::Tokens(t) => {
+                    self.app.generation_tokens_total.fetch_add(t.ids.len() as u64, Ordering::Relaxed);
                     self.first_token.get_or_insert_with(Instant::now);
                     let k_top = self.n_top_logprobs as usize;
                     for (idx, &id) in t.ids.iter().enumerate() {
@@ -1287,7 +1300,7 @@ impl Gen {
                             let tail = String::from_utf8_lossy(&self.gen_bytes[start..]);
                             if let Some(keep) = g.check(out_ids, &tail) {
                                 eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
-                                self.stopped = Some(Finish::Stop);
+                                self.stopped = Some(Finish::Length);
                                 self.app.engine.cancel(self.req_id);
                             }
                         }
@@ -1385,8 +1398,10 @@ impl Gen {
                                         images: None,
                                         prediction: Vec::new(),
                                     };
+                                    let wrap_tok = wrap_ids.len() as u64;
                                     match self.app.engine.submit(submit2) {
                                         Ok((req_id2, rx2)) => {
+                                            self.app.prompt_tokens_total.fetch_add(wrap_tok, Ordering::Relaxed);
                                             eprintln!(
                                                 "req {} -> {} session {}: thinking reserve {} (+{} answer tok after {} tok)",
                                                 self.req_id,
@@ -1599,6 +1614,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             return Err(unavailable(e));
         }
     };
+    app.prompt_tokens_total.fetch_add(plan.ids.len() as u64, Ordering::Relaxed);
     // where it starts (counts only); rank 0's "serve: req N restart:" line says what the engine found
     eprintln!("req {req_id} plan: {}", plan.describe(p.prompt.len()));
     Ok(Gen {
@@ -1804,6 +1820,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e));
         }
     };
+    app.prompt_tokens_total.fetch_add(ids.len() as u64, Ordering::Relaxed);
     eprintln!(
         "req {req_id} images: {n_images} ({n_rows} rows, {cached_imgs} cached), encoder {encoder_ms:.0} ms; prompt {} ids; session {} (base {}, reused {})",
         ids.len(),
@@ -1846,6 +1863,98 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     })
 }
 
+/// requests_waiting until the request holds a slot. Drop backs the gauge out when it never runs.
+struct WaitingGuard {
+    app: Arc<App>,
+    live: bool,
+}
+
+impl WaitingGuard {
+    fn enter(app: &Arc<App>) -> Self {
+        app.requests_waiting.fetch_add(1, Ordering::Relaxed);
+        Self { app: Arc::clone(app), live: true }
+    }
+
+    fn into_running(mut self) -> RunningGuard {
+        self.live = false;
+        self.app.requests_running.fetch_add(1, Ordering::Relaxed);
+        self.app.requests_waiting.fetch_sub(1, Ordering::Relaxed);
+        RunningGuard { app: Arc::clone(&self.app) }
+    }
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        if self.live {
+            self.app.requests_waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// requests_running until the request ends. Drop covers a client disconnect.
+struct RunningGuard {
+    app: Arc<App>,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.app.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.app.requests_running.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+enum Seat {
+    Waiting(WaitingGuard),
+    Running(RunningGuard, Pass),
+}
+
+fn peer_loopback(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+    }
+}
+
+async fn metrics(ext: axum::http::Extensions, State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let is_loopback = ext.get::<ConnectInfo<SocketAddr>>().is_some_and(|ConnectInfo(addr)| peer_loopback(addr.ip()));
+    if !is_loopback {
+        if let Err(r) = check_auth(&app, &headers) {
+            return r;
+        }
+    }
+    let body = format!(
+        "# HELP dsgb10_prompt_tokens_total prompt tokens submitted to engine\n\
+         # TYPE dsgb10_prompt_tokens_total counter\n\
+         dsgb10_prompt_tokens_total {}\n\
+         # HELP dsgb10_generation_tokens_total decoded tokens emitted by engine\n\
+         # TYPE dsgb10_generation_tokens_total counter\n\
+         dsgb10_generation_tokens_total {}\n\
+         # HELP dsgb10_requests_total requests that entered the engine gate (including errors and disconnects)\n\
+         # TYPE dsgb10_requests_total counter\n\
+         dsgb10_requests_total {}\n\
+         # HELP dsgb10_num_requests_running requests currently past the engine gate\n\
+         # TYPE dsgb10_num_requests_running gauge\n\
+         dsgb10_num_requests_running {}\n\
+         # HELP dsgb10_num_requests_waiting requests waiting at the engine gate\n\
+         # TYPE dsgb10_num_requests_waiting gauge\n\
+         dsgb10_num_requests_waiting {}\n",
+        app.prompt_tokens_total.load(Ordering::Relaxed),
+        app.generation_tokens_total.load(Ordering::Relaxed),
+        app.requests_total.load(Ordering::Relaxed),
+        app.requests_running.load(Ordering::Relaxed),
+        app.requests_waiting.load(Ordering::Relaxed),
+    );
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "text/plain; version=0.0.4; charset=utf-8"),
+            ("cache-control", "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
     if let Err(r) = check_auth(&app, &headers) {
         return r;
@@ -1885,12 +1994,13 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     }
     // The parsed request is only read again by --dump-dir's record.
     let req = if app.cfg.dump_dir.is_some() { req } else { Value::Null };
+    let waiting = WaitingGuard::enter(&app);
     // While the engine is down (the ring lent to a job, or a restart) a request waits at the gate. A
     // stream that has to wait starts at once and carries comments meanwhile, so that its client's
     // timeout sees bytes; refused, it ends with an error event. Anything else waits here, refused with
     // 503 and Retry-After.
     if p.stream && !app.gate.open(app.engine.info().is_some()) {
-        return stream(app, p, req, None);
+        return stream(app, p, req, Seat::Waiting(waiting));
     }
     let pass = match app.gate.enter(&app.engine).await {
         Ok(pass) => pass,
@@ -1900,9 +2010,11 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
             return resp;
         }
     };
+    let running = waiting.into_running();
     if p.stream {
-        return stream(app, p, req, Some(pass));
+        return stream(app, p, req, Seat::Running(running, pass));
     }
+    let _running = running;
     let mut gen = match start(&app, &p, pass).await {
         Ok(g) => g,
         Err(e) => return e.response(),
@@ -1966,7 +2078,7 @@ fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
 /// A streamed answer. Without a pass it waits at the gate first: the stream starts at once with a
 /// comment saying why, and a refusal (the hold limit, a shutdown) is its error event. Any stream gets
 /// a comment after KEEP_ALIVE without an event (waiting at the gate, or for a long prefill).
-fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Response {
+fn stream(app: Arc<App>, p: Prepared, req: Value, seat: Seat) -> Response {
     let (tx, rx) = mpsc::channel::<Event>(256);
     tokio::spawn(async move {
         let last = |e: ApiError| {
@@ -1976,26 +2088,32 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                 let _ = tx.send(Event::default().data("[DONE]")).await;
             }
         };
-        let pass = match pass {
-            Some(pass) => pass,
-            None => {
+        let (pass, running) = match seat {
+            Seat::Running(running, pass) => (pass, running),
+            Seat::Waiting(waiting) => {
                 let why = if app.gate.held() { "the ring is lent to a development job" } else { "the engine is not connected" };
                 let note = format!("waiting for the engine ({why}), up to {} s", app.gate.hold_limit().as_secs());
                 if tx.send(Event::default().comment(note)).await.is_err() {
                     return;
                 }
-                tokio::select! {
+                let pass = tokio::select! {
                     r = app.gate.enter(&app.engine) => match r {
                         Ok(pass) => pass,
                         Err(r) => return last(refused(r)).await,
                     },
                     _ = tx.closed() => return, // the client went away: counted out at the gate
-                }
+                };
+                (pass, waiting.into_running())
             }
         };
-        let mut gen = match start(&app, &p, pass).await {
-            Ok(g) => g,
-            Err(e) => return last(e).await,
+        // The handler has already returned the stream. This binding keeps the gauge until the task ends.
+        let _running = running;
+        let mut gen = tokio::select! {
+            r = start(&app, &p, pass) => match r {
+                Ok(g) => g,
+                Err(e) => return last(e).await,
+            },
+            _ = tx.closed() => return,
         };
         dump(&app, &req, &p, &gen);
         let id = format!("chatcmpl-{}", app.random_hex(24));
@@ -2014,7 +2132,10 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
         let mut jfilter = JsonFenceFilter::new(p.json_mode);
         let mut emitted_calls = 0usize;
         loop {
-            let end = gen.next(&mut out, &mut out_lp).await;
+            let end = tokio::select! {
+                e = gen.next(&mut out, &mut out_lp) => e,
+                _ = tx.closed() => return,
+            };
             let mut step_lp = if p.logprobs && !out_lp.is_empty() {
                 Some(json!({"content": std::mem::take(&mut out_lp)}))
             } else {
@@ -2771,5 +2892,153 @@ pub(crate) mod tests {
         }
         acc2.push_str(&jf2.finish());
         assert_eq!(acc2, "{\"k\": \"```\"}");
+    }
+
+    #[tokio::test]
+    async fn loop_guard_abort_finishes_with_length() {
+        let mut c = cfg();
+        c.loop_guard = Some(LoopGuard { identical: 4, ..LoopGuard::default() });
+        let b2u = crate::tokenizer::bytes_to_unicode();
+        let vocab: Map<String, Value> = b2u.iter().enumerate().map(|(i, c)| (c.to_string(), json!(i))).collect();
+        let tok_json = json!({"added_tokens": [], "model": {"type": "BPE", "vocab": vocab, "merges": []}}).to_string();
+        let tok = Arc::new(Tokenizer::from_json(&tok_json).unwrap());
+        let engine = EngineClient::start(std::path::PathBuf::from("/tmp/nonexistent-dsfront-test.sock"));
+        let app = App::new(c, tok, engine);
+        let pass = app.gate.enter_for_test(&|| true).await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(EngineEvent::Tokens(crate::protocol::Tokens { req_id: 1, ids: vec![1, 1, 1, 1], logprobs: None, top: None })).unwrap();
+        tx.send(EngineEvent::Done(crate::protocol::Done {
+            req_id: 1, reason: DoneReason::Cancelled, prompt_tokens: 1, cached_tokens: 0, completion_tokens: 4,
+            queue_us: 0, prefill_us: 0, decode_us: 0, error: String::new(),
+        })).unwrap();
+        let mut gen = Gen {
+            app,
+            _pass: pass,
+            req_id: 1,
+            session_id: 1,
+            prompt_text: String::new(),
+            prompt_ids: vec![1],
+            img_sigs: Vec::new(),
+            rx,
+            stop_ids: Vec::new(),
+            stopper: StopMatcher::new(Vec::new()),
+            parser: StreamParser::with_tools(ThinkingMode::Chat, false),
+            dec: StreamDecoder::default(),
+            want_logprobs: false,
+            n_top_logprobs: 0,
+            reserve_left: 0,
+            ctx_limit: 0,
+            cont_temperature: 0.0,
+            cont_top_p: 1.0,
+            cont_top_k: 0,
+            cont_seed: None,
+            cont_flags: 0,
+            loop_mode: false,
+            cached_phase1: None,
+            ids: Vec::new(),
+            kept: 0,
+            gen_bytes: Vec::new(),
+            gen_ends: Vec::new(),
+            stopped: None,
+            done: false,
+            t0: Instant::now(),
+            first_token: None,
+        };
+        let mut out = Vec::new();
+        let mut out_lp = Vec::new();
+        let mut got_finish = None;
+        while got_finish.is_none() {
+            if let Some(res) = gen.next(&mut out, &mut out_lp).await {
+                got_finish = Some(res.unwrap().0);
+            }
+        }
+        assert_eq!(got_finish, Some(Finish::Length));
+    }
+
+    fn test_app(api_key: Option<&str>) -> Arc<App> {
+        let mut c = cfg();
+        c.api_key = api_key.map(|s| s.to_string());
+        let b2u = crate::tokenizer::bytes_to_unicode();
+        let vocab: Map<String, Value> = b2u.iter().enumerate().map(|(i, c)| (c.to_string(), json!(i))).collect();
+        let tok_json = json!({"added_tokens": [], "model": {"type": "BPE", "vocab": vocab, "merges": []}}).to_string();
+        let tok = Arc::new(Tokenizer::from_json(&tok_json).unwrap());
+        let engine = EngineClient::start(std::path::PathBuf::from("/tmp/nonexistent-dsfront-test.sock"));
+        App::new(c, tok, engine)
+    }
+
+    #[tokio::test]
+    async fn metrics_option_connect_info_and_auth() {
+        let app = test_app(Some("secret-key"));
+
+        // Plain handler call without ConnectInfo extension must NOT 500; treats peer as non-loopback -> 401.
+        let resp = metrics(axum::http::Extensions::new(), State(app.clone()), HeaderMap::new()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // With valid bearer token -> 200 + Prometheus 0.0.4 UTF-8 body.
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer secret-key".parse().unwrap());
+        let resp = metrics(axum::http::Extensions::new(), State(app.clone()), h).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("content-type").unwrap().to_str().unwrap(),
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        let body = String::from_utf8(axum::body::to_bytes(resp.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+        assert!(body.contains("dsgb10_prompt_tokens_total 0\n"));
+        assert!(body.contains("dsgb10_generation_tokens_total 0\n"));
+        assert!(body.contains("dsgb10_requests_total 0\n"));
+        assert!(body.contains("dsgb10_num_requests_running 0\n"));
+        assert!(body.contains("dsgb10_num_requests_waiting 0\n"));
+
+        // With loopback ConnectInfo (IPv4 and IPv6) -> 200 without bearer token.
+        for addr in ["127.0.0.1:42424", "[::1]:42424"] {
+            let mut ext = axum::http::Extensions::new();
+            ext.insert(ConnectInfo(addr.parse::<SocketAddr>().unwrap()));
+            let resp = metrics(ext, State(app.clone()), HeaderMap::new()).await;
+            assert_eq!(resp.status(), StatusCode::OK, "loopback {addr} should succeed");
+        }
+
+        // With non-loopback ConnectInfo -> 401 without bearer token.
+        let mut ext = axum::http::Extensions::new();
+        ext.insert(ConnectInfo("10.200.0.5:42424".parse::<SocketAddr>().unwrap()));
+        let resp = metrics(ext, State(app.clone()), HeaderMap::new()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // End-to-end HTTP via plain axum::serve(l, router(app)) (without ConnectInfo) returns 401, never 500.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut s, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut out = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut s, &mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 401 "), "got: {out}");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn metrics_guards_and_rejected_chat_accounting() {
+        let app = test_app(Some("secret-key"));
+
+        // 401 and 400 on chat() must not touch waiting, running, or requests_total.
+        let resp = chat(State(app.clone()), HeaderMap::new(), Bytes::from_static(b"{}")).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer secret-key".parse().unwrap());
+        let resp = chat(State(app.clone()), h, Bytes::from_static(b"{bad json")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(app.requests_waiting.load(Ordering::Relaxed), 0);
+        assert_eq!(app.requests_running.load(Ordering::Relaxed), 0);
+        assert_eq!(app.requests_total.load(Ordering::Relaxed), 0);
+
+        // WaitingGuard -> into_running -> drop transitions cleanly with exact counts.
+        let w = WaitingGuard::enter(&app);
+        assert_eq!(app.requests_waiting.load(Ordering::Relaxed), 1);
+        let rg = w.into_running();
+        assert_eq!(app.requests_waiting.load(Ordering::Relaxed), 0);
+        assert_eq!(app.requests_running.load(Ordering::Relaxed), 1);
+        drop(rg);
+        assert_eq!(app.requests_running.load(Ordering::Relaxed), 0);
+        assert_eq!(app.requests_total.load(Ordering::Relaxed), 1);
     }
 }

@@ -94,6 +94,11 @@ impl Gate {
         self.enter_when(|| engine.info().is_some()).await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn enter_for_test(self: &Arc<Gate>, connected: impl Fn() -> bool) -> Result<Pass, Refused> {
+        self.enter_when(connected).await
+    }
+
     async fn enter_when(self: &Arc<Gate>, connected: impl Fn() -> bool) -> Result<Pass, Refused> {
         let t0 = Instant::now();
         let mut w = Waiting { gate: self.clone(), counted: false };
