@@ -20,7 +20,9 @@
 #                             the production endpoint (M9, the owner's go-ahead on 2026-10-12): only with
 #                             DSGB10_PROD=1
 #   DSGB10_KEY_FILE           the API key, which dsfront reads from this file (mode 600):
-#                             ~/dsgb10-data/dev-api-key. It is never on a command line
+#                             ~/dsgb10-data/dev-api-key. It is never on a command line.
+#                             An empty value omits --api-key-file, and only when every
+#                             DSGB10_ADDR is 127.0.0.1
 #   DSGB10_ENGINE_ARGS        the engine's arguments after --mode serve --socket <run/engine.sock>:
 #                             --max-ctx 262144 (the rest are serve's defaults)
 #   DSGB10_FRONT_ARGS         more of dsfront's arguments
@@ -30,7 +32,8 @@
 #                             engine/build/server/dsgb10_rank, frontend/target/release/dsfront
 #   DSGB10_YIELD_IDLE_S (600) the ring is lent to a job that waits for it (run4.sh, ring.sh) once no
 #                             request has come for this long, and comes back when the job is done
-#                             (docs/engine.md, "Borrowing the ring")
+#                             (docs/engine.md, "Borrowing the ring"). 0 disables lending, so a
+#                             waiting job never receives the ring
 #   DSGB10_HOLD_S (600)       while the engine is down (lent, or restarting) dsfront holds a request this
 #                             long, then answers 503 with Retry-After
 #   MIN_AVAIL_GIB (100)       a box with less MemAvailable than this after the page-cache eviction fails
@@ -86,7 +89,12 @@ state() {  # state words...: run/state is "<state> <epoch> <what>"; starting|wai
 
 settings() {
   ADDR=${DSGB10_ADDR:-127.0.0.1} PORT=${DSGB10_PORT:-18893}
-  KEY=${DSGB10_KEY_FILE:-$HOME/dsgb10-data/dev-api-key}
+  # ${VAR:-default} treats an empty value as unset. An empty DSGB10_KEY_FILE must stay empty.
+  if [ -z "${DSGB10_KEY_FILE+x}" ]; then
+    KEY=$HOME/dsgb10-data/dev-api-key
+  else
+    KEY=$DSGB10_KEY_FILE
+  fi
   EARGS=${DSGB10_ENGINE_ARGS:---max-ctx 262144} FARGS=${DSGB10_FRONT_ARGS:-} NOTE=${DSGB10_NOTE:-}
   [ "$MOCK" = 1 ] && EARGS=${DSGB10_ENGINE_ARGS:---delay-ms 5}  # the mock engine's arguments
   BIN=${DSGB10_BIN:-$SRC/engine/build/server/$NAME} FBIN=${DSGB10_FRONT_BIN:-$SRC/frontend/target/release/dsfront}
@@ -97,6 +105,15 @@ settings() {
 
 # the front-end's addresses, one per line; its URLs; every address's /health code; all of them 200
 addrs() { tr ', ' '\n\n' <<< "$ADDR" | sed '/^$/d'; }
+# Empty DSGB10_KEY_FILE is allowed only when every address is loopback.
+loopback_only() {
+  local a n=0
+  for a in $(addrs); do
+    n=$((n + 1))
+    [ "$a" = 127.0.0.1 ] || return 1
+  done
+  [ "$n" -ge 1 ]
+}
 urls() { addrs | sed "s|.*|http://&:$PORT/v1|" | paste -sd' '; }
 health() {
   local a
@@ -119,9 +136,17 @@ check() {
   [ "$(addrs | sort | uniq -d)" = "" ] || die "DSGB10_ADDR names an address twice"
   [[ $PORT =~ ^[0-9]+$ ]] || die "DSGB10_PORT '$PORT' is not a port"
   [ "$PORT" != 8888 ] || [ "${DSGB10_PROD:-}" = 1 ] || die "port 8888 is the production endpoint: DSGB10_PROD=1"
-  [ -r "$KEY" ] || die "no API key file $KEY"
-  [ $((8#$(stat -c %a "$KEY") & 8#077)) = 0 ] || die "$KEY can be read by others: chmod 600 it"
+  if [ -z "$KEY" ]; then
+    loopback_only || die "empty DSGB10_KEY_FILE is only allowed when every DSGB10_ADDR is 127.0.0.1"
+    case " $FARGS " in
+      *" --listen "*|*" --listen="*) die "DSGB10_FRONT_ARGS must not pass --listen when DSGB10_KEY_FILE is empty" ;;
+    esac
+  else
+    [ -r "$KEY" ] || die "no API key file $KEY"
+    [ $((8#$(stat -c %a "$KEY") & 8#077)) = 0 ] || die "$KEY can be read by others: chmod 600 it"
+  fi
   [[ $YIELD_IDLE_S =~ ^[0-9]+$ && $HOLD_S =~ ^[0-9]+$ ]] || die "DSGB10_YIELD_IDLE_S and DSGB10_HOLD_S are seconds"
+  YIELD_IDLE_S=$((10#$YIELD_IDLE_S)) HOLD_S=$((10#$HOLD_S))
   [[ $KEEP_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "DSGB10_KEEP_GIB '$KEEP_GIB' is not GiB"
   if [ "$MOCK" = 1 ]; then  # a test instance must share nothing with the service
     [ "$H" != "$(fleet_local "$FLEET_SERVICE_DIR")" ] || die "a mock instance needs its own DSGB10_HOME"
@@ -267,7 +292,12 @@ stop_engine() {  # rank 0 first: on SIGTERM a server ends the request in flight,
 
 start_front() {
   rotate "$LOGS/front.log"
-  "$H/bin/dsfront" serve $(addrs | sed "s|.*|--listen &:$PORT|") --engine-socket "$SOCK" --api-key-file "$KEY" \
+  # An empty key is loopback with no file. Omit the flag; do not pass an empty path.
+  local -a key_arg=()
+  if [ -n "$KEY" ]; then
+    key_arg=(--api-key-file "$KEY")
+  fi
+  "$H/bin/dsfront" serve $(addrs | sed "s|.*|--listen &:$PORT|") --engine-socket "$SOCK" ${key_arg[@]+"${key_arg[@]}"} \
     --admin-socket "$ADMIN" --hold-s "$HOLD_S" --table-file "$RUN/front.table" $FARGS >> "$LOGS/front.log" 2>&1 < /dev/null 6>&- 8>&- 9>&- &
   FE=$! FE_T=$(date +%s)
   echo "$FE" > "$RUN/front.pid"
@@ -414,15 +444,18 @@ supervise() {
     # the ring: lent to a job that waits, once idle; back when the job is done and no other waits, or
     # at once if requests wait (requests first)
     if [ "$LENT" = 0 ]; then
-      jobs=$(wants)
-      # not within YIELD_IDLE_S of the engine's last start either: what brought it back was a request
-      if [ -n "$jobs" ] && [ -z "$STOP" ] && { [ -z "$R0" ] || { [ "$READY" = 1 ] && ((now - READY_T >= YIELD_IDLE_S)); }; } &&
-        [ "$(admin hold "$YIELD_IDLE_S")" = ok ]; then
-        lend "$jobs"
-      elif [ -n "$jobs" ] && [ "$jobs" != "$seen" ]; then
-        log "waiting for the ring: $(paste -sd'|' <<< "$jobs"); it is lent once no request has come for $YIELD_IDLE_S s"
+      # 0 disables lending. A ring this process did not hold at start is still reclaimed below.
+      if [ "$YIELD_IDLE_S" != 0 ]; then
+        jobs=$(wants)
+        # not within YIELD_IDLE_S of the engine's last start either: what brought it back was a request
+        if [ -n "$jobs" ] && [ -z "$STOP" ] && { [ -z "$R0" ] || { [ "$READY" = 1 ] && ((now - READY_T >= YIELD_IDLE_S)); }; } &&
+          [ "$(admin hold "$YIELD_IDLE_S")" = ok ]; then
+          lend "$jobs"
+        elif [ -n "$jobs" ] && [ "$jobs" != "$seen" ]; then
+          log "waiting for the ring: $(paste -sd'|' <<< "$jobs"); it is lent once no request has come for $YIELD_IDLE_S s"
+        fi
+        seen=$jobs
       fi
-      seen=$jobs
     else
       g=$(admin status)
       # waiting at the start: dsfront says the ring is lent (/health, a waiting stream's comment)

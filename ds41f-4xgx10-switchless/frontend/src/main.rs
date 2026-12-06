@@ -12,6 +12,7 @@ fn usage() -> ! {
                                 never 0.0.0.0 or ::)
       --engine-socket PATH      /tmp/dsgb10-engine.sock
       --api-key-file PATH       require this bearer key (the file's content, trimmed)
+      --allow-no-auth           allow unauthenticated serving on non-loopback listen addresses
       --model-name NAME         deepseek-v4.1-flash-uncensored
       --max-tokens N            default and cap for max_tokens: 32768
       --effort N                reasoning effort budget when a request names none: 75
@@ -120,7 +121,18 @@ fn serve(args: &[String]) {
         }
         k
     });
+    let allow_no_auth = args.iter().any(|a| a == "--allow-no-auth");
     if api_key.is_none() {
+        for a in &listen {
+            let is_lb = match a.ip() {
+                std::net::IpAddr::V4(v4) => v4.is_loopback(),
+                std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+            };
+            if !is_lb && !allow_no_auth {
+                eprintln!("refusing to listen on non-loopback address {a} without --api-key-file (pass --allow-no-auth to override)");
+                std::process::exit(2);
+            }
+        }
         eprintln!("warning: no --api-key-file, requests are not authenticated");
     }
     let cfg = ServerConfig {
