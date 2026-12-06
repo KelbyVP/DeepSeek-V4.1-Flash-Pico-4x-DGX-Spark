@@ -463,6 +463,7 @@ constexpr int kNever = 1 << 30;       // Session::dec_lo of rings that are valid
 // client dropped), and a session holds O(log E) snapshots (28 at 250k positions, not 245). As E grows
 // the multiples coarsen, so a snapshot dropped once is never wanted again.
 bool keep_snap(int s, int E, int every) {
+  if (s == every || s == 2 * every) return true;  // keep early 1K/2K system-prompt restart points
   const int64_t d = (int64_t)E - s, dense = 8ll * every;
   if (d < dense) return true;
   int64_t g = 2ll * every;
