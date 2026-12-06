@@ -176,16 +176,13 @@ __device__ __forceinline__ float swiglu(float gt, float up) {
 // act_quant of 8 consecutive values per lane, 4 lanes per 32-block (lanes 4j..4j+3, all 32 lanes of
 // the warp present): the e4m3 bytes, and the block's ue8m0 byte in e.
 __device__ __forceinline__ uint2 quant8(const float (&v)[8], uint32_t& e) {
-  float m = 0.f;
-#pragma unroll
-  for (int i = 0; i < 8; ++i) m = fmaxf(m, fabsf(v[i]));
+  float m = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+                  fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
   m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
   m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
   e = act_scale_byte(m);
-  uint32_t b[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) b[i] = quant_e4m3(v[i], e);
-  return make_uint2(b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24, b[4] | b[5] << 8 | b[6] << 16 | b[7] << 24);
+  const float inv = __uint_as_float((254u - e) << 23);
+  return make_uint2(e4m3x4_hw(v[0], v[1], v[2], v[3], inv), e4m3x4_hw(v[4], v[5], v[6], v[7], inv));
 }
 
 __device__ __forceinline__ void bf16x8(const uint4& u, float (&v)[8]) {
@@ -229,9 +226,26 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp % NWM, wn = warp / NWM;
   const int M = a.M, K = a.K, KT = K / 64, KB = K / 32;
-  // swap_xy: m-tiles along x when N > M so each N-tile's weights stay hot in L2 across all M rows
-  const int m0 = (a.swap_xy ? blockIdx.x : blockIdx.y) * BM;
-  const int nt = a.swap_xy ? blockIdx.y : blockIdx.x;
+  // Wave 13 L2 swizzle:
+  // - When group_rows > 0: sweep (grp outer, m_tile middle, nt_in_g inner) so all N-tiles of a group
+  //   share the exact same 1 MB M-slice of xq_grp simultaneously in L2 while keeping W_grp (4 MB) L2-hot!
+  // - Otherwise: swap_xy sweeps M-tiles first for large W (N > M).
+  int m0, nt;
+  if (a.group_rows > 0 && a.group_rows >= BN) {
+    const int n_per_g = a.group_rows / BN;
+    const int mtiles = (M + BM - 1) / BM;
+    const int id = (int)blockIdx.y * (int)gridDim.x + (int)blockIdx.x;
+    const int g_tiles = mtiles * n_per_g;
+    const int g_id = id / g_tiles;
+    const int rem = id - g_id * g_tiles;
+    const int m_t = rem / n_per_g;
+    const int n_t = rem - m_t * n_per_g;
+    m0 = m_t * BM;
+    nt = g_id * n_per_g + n_t;
+  } else {
+    m0 = (a.swap_xy ? blockIdx.x : blockIdx.y) * BM;
+    nt = a.swap_xy ? blockIdx.y : blockIdx.x;
+  }
   int si = 0;
   if (EPI == kEpiBf16)
     while (si + 1 < a.nseg && nt >= a.tile0[si + 1]) ++si;
@@ -2293,6 +2307,12 @@ void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
   a.tile0[0] = 0;
   for (int i = 0; i < nseg; ++i) a.tile0[i + 1] = a.tile0[i] + segs[i].N / bn;
   const int nt = a.tile0[nseg];
+  if (M <= 128 && v == 0 && bn == 128 && nt < 96) {
+    a.tile0[0] = 0;
+    for (int i = 0; i < nseg; ++i) a.tile0[i + 1] = a.tile0[i] + segs[i].N / 64;
+    launch_gemm_fp8<128, 64, 64, 32, 4, kEpiBf16>(a, a.tile0[nseg], st);
+    return;
+  }
   if (bn == 64) launch_gemm_fp8<128, 64, 64, 32, 4, kEpiBf16>(a, nt, st);
   else if (bn == 256 && v == 5) launch_gemm_fp8<128, 256, 64, 64, 4, kEpiBf16>(a, nt, st);
   else if (bn == 256) launch_gemm_fp8<128, 256, 64, 64, 3, kEpiBf16>(a, nt, st);

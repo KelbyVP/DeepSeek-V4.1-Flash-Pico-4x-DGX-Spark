@@ -154,7 +154,10 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   if (p.moe_at > 0) {
     const int scols = kDim / p.moe_at;
     const size_t elem_b = p.moe_at_bf16 ? 2 : 4;
-    for (int k = 0; k < 2; ++k) p.ymoe_strip[k] = dalloc<uint8_t>((size_t)M4 * scols * elem_b);
+    for (int k = 0; k < 2; ++k) {
+      p.ymoe_strip[k] = dalloc<uint8_t>((size_t)M4 * scols * elem_b);
+      CUDA_CHECK(cudaMemset(p.ymoe_strip[k], 0, (size_t)M4 * scols * elem_b));
+    }
   }
   if (p.dp_sh) {
     p.shq_dp = dalloc<uint8_t>((size_t)Q * kRanks * kInterPart);
@@ -508,6 +511,7 @@ void Model::Impl::boundary_p(int M, const bf16* sub, const bf16* res, const floa
       b.xs = p.ys + (size_t)p.r0 * (kDim / 32);
     }
     b.pre_out = pre_out, b.post_out = post_out, b.comb_out = comb_out;
+    b.skip_x_out = (nh == 0 && !kv_src(nL) && !idx_src(nL) && !active_loop_lora(nL));
   }
   dsk::hc_boundary_p(b, M, st);
 }

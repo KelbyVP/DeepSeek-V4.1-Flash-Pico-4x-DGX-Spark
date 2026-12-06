@@ -86,6 +86,7 @@ struct HcBoundary {
   uint8_t *xq4 = nullptr, *xs4 = nullptr;  // Wave 11D: fused lane-matched MXFP4 [rows][2560], ue8m0 [rows][160]
   float *pre_out = nullptr, *post_out = nullptr, *comb_out = nullptr;
   float* proj_out = nullptr;          // optional [rows][25]: hc_fn . y and sum(y^2) (tests)
+  bool skip_x_out = false;     // Wave 13: caller will not read x_out (normed p.y); skip DRAM write when x_raw is in SMEM
 };
 void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s);
 // hc_boundary_p's rows per CTA (4, 8, 16, 32; -1: by the chunk's rows; 0: the default) and L2 prefetch

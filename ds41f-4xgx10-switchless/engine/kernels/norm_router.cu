@@ -398,9 +398,8 @@ __global__ void __launch_bounds__(320) k_rmsnorm_5120(const __nv_bfloat16* __res
       amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
       amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
       const uint32_t e = act_scale_byte(amax);
-      uint2 qv = make_uint2(0, 0);
-#pragma unroll
-      for (int j = 0; j < 8; ++j) (j < 4 ? qv.x : qv.y) |= quant_e4m3(y[j], e) << (8 * (j & 3));
+      const float inv = __uint_as_float((254u - e) << 23);
+      const uint2 qv = make_uint2(e4m3x4_hw(y[0], y[1], y[2], y[3], inv), e4m3x4_hw(y[4], y[5], y[6], y[7], inv));
       *reinterpret_cast<uint2*>(q + row * 5120 + 8 * c) = qv;
       if ((tid & 3) == 0 && qs) qs[row * 160 + (c >> 2)] = (uint8_t)e;
     }
@@ -464,9 +463,8 @@ __global__ void __launch_bounds__(160) k_rmsnorm_1280(const __nv_bfloat16* __res
     const int blk = tid >> 2, t = tid & 3;
     if (q8) {
       const uint32_t e = act_scale_byte(amax);
-      uint2 qv = make_uint2(0, 0);
-#pragma unroll
-      for (int j = 0; j < 8; ++j) (j < 4 ? qv.x : qv.y) |= quant_e4m3(y[j], e) << (8 * (j & 3));
+      const float inv = __uint_as_float((254u - e) << 23);
+      const uint2 qv = make_uint2(e4m3x4_hw(y[0], y[1], y[2], y[3], inv), e4m3x4_hw(y[4], y[5], y[6], y[7], inv));
       *reinterpret_cast<uint2*>(q8 + row * 1280 + 8 * tid) = qv;
       if (t == 0 && s8) s8[row * 40 + blk] = (uint8_t)e;
     }
