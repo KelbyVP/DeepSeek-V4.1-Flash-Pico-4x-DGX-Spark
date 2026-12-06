@@ -63,7 +63,7 @@ pub const LINE_WINDOW_TOKENS: usize = 512;
 
 impl Default for LoopGuard {
     fn default() -> Self {
-        LoopGuard { ngram: 32, ngram_max: 256, repeats: 4, identical: 64, line_repeats: 8, line_min: 16 }
+        LoopGuard { ngram: 32, ngram_max: 256, repeats: 4, identical: 512, line_repeats: 8, line_min: 16 }
     }
 }
 
@@ -96,6 +96,9 @@ impl LoopGuard {
             let max_p = self.ngram_max.max(self.ngram).min(n / self.repeats);
             for period in self.ngram..=max_p {
                 let unit = &ids[n - period..];
+                if self.identical > 0 && unit.iter().all(|&x| x == unit[0]) {
+                    continue;
+                }
                 if (1..self.repeats).all(|r| &ids[n - (r + 1) * period..n - r * period] == unit) {
                     return Some(n - (self.repeats - 1) * period);
                 }
@@ -139,7 +142,9 @@ mod tests {
         let ids: Vec<u32> = cycle.iter().cycle().take(36 * 4).cloned().collect();
         assert_eq!(g.check(&ids, ""), Some(36));
         assert_eq!(g.check(&ids[..36 * 4 - 1], ""), None);
-        assert_eq!(g.check(&vec![7; 64], ""), Some(1));
+        assert_eq!(g.check(&vec![7; 65], ""), None);
+        assert_eq!(g.check(&vec![7; 511], ""), None);
+        assert_eq!(g.check(&vec![7; 512], ""), Some(1));
         let text = "line that repeats itself\n".repeat(8);
         assert_eq!(g.check(&[1, 2, 3], &text), Some(3));
         assert_eq!(g.check(&[1, 2, 3], &"short\n".repeat(8)), None);
