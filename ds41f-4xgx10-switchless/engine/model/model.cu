@@ -1474,7 +1474,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
   ops::StepIn& in = in_h[n % ops::kInSlots];
   for (int r = 0; r < kMaxRows; ++r) {  // the entries past R repeat the last row's
     const int q = std::min(r, R - 1);
-    in.tokens[r] = r < R ? b.tokens[r] : 0;
+    in.tokens[r] = b.tokens[q];
     in.pos[r] = b.pos[q], in.slot[r] = unit_of[b.slot[q]], in.sess[r] = b.sess[q];
   }
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.nsess - 1)]);
@@ -1494,15 +1494,11 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
       std::copy(in.slot, in.slot + kMaxRows, late.slot);  // units
     } else {
       if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
-      const int Rg = (R > kDecodeRows && !(b.flags & (kFlagInject | kFlagInjectSub | kFlagLogits | kFlagDump)))
-                         ? ops::spec_body_rows(R)
-                         : R;
+      const int Rg = engram_pad_rows(R, b.flags);
       engram_rows(R, b.tokens, b.pos, in.slot, seq, Rg);
     }
   }
-  const int Rg = (R > kDecodeRows && !(b.flags & (kFlagInject | kFlagInjectSub | kFlagLogits | kFlagDump)))
-                     ? ops::spec_body_rows(R)
-                     : R;
+  const int Rg = engram_pad_rows(R, b.flags);
   return run_step(n, Rg, scan_ctx(pos_last), b.flags, b.sink, b.pos[0]);
 }
 
@@ -1543,8 +1539,7 @@ void Model::Impl::engram_late_batch(const int32_t* tokens) {
   if (!store) return;
   if (!late.on || !late.batch || late.any) die("model: engram_late_batch with no batch step waiting for its tokens");
   if (n_steps >= 2) wait_done(n_steps - 2);  // the step before it has read the Engram buffers
-  engram_rows(late.R, tokens, late.pos, late.slot, late.seq,
-              late.R > kDecodeRows ? ops::spec_body_rows(late.R) : late.R);
+  engram_rows(late.R, tokens, late.pos, late.slot, late.seq, engram_pad_rows(late.R, 0));
   late.on = false;
 }
 
@@ -1557,7 +1552,7 @@ void Model::Impl::engram_late_rows(int R, const int32_t* tok, const int32_t* pos
   if (n_steps >= 2) wait_done(n_steps - 2);  // the step before it has read the Engram buffers
   int32_t u[kMaxRows];  // the server's slots -> units
   for (int r = 0; r < R; ++r) u[r] = unit_of[slot[r]];
-  engram_rows(R, tok, pos, u, late.seq, ops::spec_body_rows(R));  // wide64: the bucket's rows
+  engram_rows(R, tok, pos, u, late.seq, engram_pad_rows(R, 0));  // wide64: the bucket's rows
   late.on = false;
 }
 

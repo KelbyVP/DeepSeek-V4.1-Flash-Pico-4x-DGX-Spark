@@ -244,6 +244,10 @@ void test_wide_buckets_and_scheduling_invariants() {
   for (int R = 1; R <= model::kMaxRows; ++R) {
     const int br = model::ops::spec_body_rows(R);
     check(br >= R && br <= model::kMaxRows, "spec_body_rows(R) in [R, kMaxRows]");
+    const int ep = model::ops::engram_pad_rows(R, false);
+    const int ep_exact = model::ops::engram_pad_rows(R, true);
+    check(ep == br, "engram_pad_rows(R, false) matches spec_body_rows(R) for all ranks");
+    check(ep_exact == R, "engram_pad_rows(R, true) preserves exact R for golden/dump paths");
     const int G = (R + 15) / 16;
     check(G <= 40, "gemm_bf16x_head G <= 40 covers full R <= 640");
     const int bm = (R <= 192 ? 16 : R <= 320 ? 32 : 64);

@@ -21,6 +21,7 @@
 #include "model/model.h"
 #include "model/loop.h"
 #include "model/ops.h"
+#include "model/spec_batch.h"
 
 namespace model {
 namespace detail {
@@ -155,6 +156,10 @@ struct Model::Impl {
   int nslots = 1, cur_slot = 0;  // logical slots (the server's), the current one
   int nunits = 1, cur_unit = 0;  // physical units (config.h kUnitMul): what slot tables and strides index
   int unit_of[kMaxSlots] = {}, slot_ctx_[kMaxSlots] = {};
+  static constexpr uint32_t kEngramGoldenFlags = kFlagInject | kFlagInjectSub | kFlagLogits | kFlagDump;
+  static int engram_pad_rows(int R, uint32_t flags) {
+    return ops::engram_pad_rows(R, (flags & kEngramGoldenFlags) != 0);
+  }
   float2 *rope_plain, *rope_yarn;
   int kstride;
 

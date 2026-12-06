@@ -23,6 +23,9 @@ __host__ __device__ inline int spec_body(int R) {  // the switch body of a step 
 __host__ __device__ inline int spec_body_rows(int R) {  // the rows that body runs
   return R <= kDecodeRows ? R : wide_bucket_rows(spec_body(R) - kDecodeRows);
 }
+__host__ __device__ inline int engram_pad_rows(int R, bool exact_rows) {  // Engram pad rows matching body()
+  return (R > kDecodeRows && !exact_rows) ? spec_body_rows(R) : R;
+}
 
 // A batch verify step's rows from the entries' spec states: the entries on (sess_on), in entry order,
 // each its next_rows rows (its bonus token, then its drafts) at next_pos0 .., with its slot (sess_slot)
