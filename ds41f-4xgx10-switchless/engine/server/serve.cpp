@@ -1092,6 +1092,7 @@ class Server {
     std::vector<Cand> cands;
     std::deque<Request> skipped;
     std::set<uint64_t> seen_sid;
+    std::set<uint64_t> seen_base;
     std::vector<char> used_slot(slot_.size(), 0);
     auto pick_free = [&](int need) -> int {
       const int ns = (int)slot_.size();
@@ -1146,7 +1147,7 @@ class Server {
         Session* src = ex ? ex : (h.base_session_id ? find(h.base_session_id) : nullptr);
         if (ex) {
           is_existing = true;
-          if (!bp_warm || n > kBatchWarmMaxCtx || m_.state_info(ex->h).on_disk) {
+          if (!bp_warm || n > kBatchWarmMaxCtx || m_.state_info(ex->h).on_disk || seen_base.count(h.session_id)) {
             ok = false;
           } else if (ex->slot >= 0 && !fits(ex->slot, need)) {
             ok = false;
@@ -1176,7 +1177,8 @@ class Server {
               if (fpl.how != kCold) {
                 const int new_len = n - fpl.q;
                 const bool ced_ok = o_.ced && bp_packed && new_len >= kReplay && new_len <= bp_max_len;
-                if (bp_warm && n <= kBatchWarmMaxCtx && !flying_.count(h.base_session_id) && fpl.q > 0 &&
+                if (bp_warm && n <= kBatchWarmMaxCtx && !flying_.count(h.base_session_id) &&
+                    !seen_sid.count(h.base_session_id) && fpl.q > 0 &&
                     new_len >= 1 && new_len <= max_tok && (plan_dec_ok(*src, fpl) || ced_ok)) {
                   pl = fpl;
                   src_id = h.base_session_id;
@@ -1202,6 +1204,7 @@ class Server {
       }
       used_slot[s] = 1;
       seen_sid.insert(h.session_id);
+      if (src_id && !is_existing) seen_base.insert(src_id);
       cands.push_back(Cand{std::move(rq), s, need, src_id, is_existing, src_live, pl});
     }
     if ((int)cands.size() < min_n) {
