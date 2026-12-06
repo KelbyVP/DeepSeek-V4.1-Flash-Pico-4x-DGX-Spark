@@ -772,4 +772,24 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
     die("sample: max_rows %d (%d, %d or %d)", max_rows, kLowRows, kDecodeRows, kMaxRows);
 }
 
+static __global__ void k_reset_unit_state(int u0, int span, int32_t* dsml_state) {
+  const int i = threadIdx.x;
+  if (i >= span) return;
+  const int u = u0 + i;
+  if (u < 0 || u >= kMaxUnits) return;
+  g_rep_init[u] = 0;
+  if (dsml_state) {
+    dsml_state[u] = -1;
+    dsml_state[kMaxUnits + u] = -1;
+    dsml_state[2 * kMaxUnits + u] = -1;
+    dsml_state[3 * kMaxUnits + u] = -1;
+  }
+}
+
+void reset_unit_state(int u, int span, int32_t* dsml_state, cudaStream_t s) {
+  if (span <= 0 || u < 0 || u + span > kMaxUnits) return;
+  k_reset_unit_state<<<1, span, 0, s>>>(u, span, dsml_state);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace model::ops

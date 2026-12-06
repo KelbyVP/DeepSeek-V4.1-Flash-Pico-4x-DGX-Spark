@@ -47,6 +47,7 @@
 // their sessions as before the stop.
 #include "dspark/dspark.h"
 #include "server/serve.h"
+#include "server/buddy.h"
 #include "server/copy.h"
 
 #include <poll.h>
@@ -533,7 +534,12 @@ void add(DecodeEnd& a, const DecodeEnd& b) {
 class Server {
  public:
   Server(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o, Io& io, size_t budget)
-      : m_(m), ring_(ring), wd_(wd), o_(o), io_(io), budget_(budget), slot_(m.slots(), 0) {}
+      : m_(m), ring_(ring), wd_(wd), o_(o), io_(io), budget_(budget), slot_(m.slots(), 0) {
+    if (m_.kv_units() > 0) {
+      buddy_.init(m_.slots(), m_.kv_units(), model::kUnitMul);
+      state({{kStBindSlot, 0, 0, 0}});
+    }
+  }
 
   // Requests let go after their session's last one ended first, then those that waited for a slot (when
   // one is there), then the front-end's frames, then a run of the requests decoding (run).
@@ -604,7 +610,7 @@ class Server {
       sweep();
       if (bp.first > 0) drain_io();
       if (bp.first > 0) {
-        while (!wait_.empty() && pick_slot({}, need_clamped(wait_.front())) >= 0) {
+        while (!wait_.empty() && can_acquire_slot({}, need_clamped(wait_.front()))) {
           ready_.push_back(std::move(wait_.front()));
           wait_.pop_front();
         }
@@ -616,7 +622,7 @@ class Server {
         Request rq = std::move(ready_.front());
         ready_.pop_front();
         admit(std::move(rq));
-      } else if (!wait_.empty() && pick_slot({}, need_clamped(wait_.front())) >= 0) {
+      } else if (!wait_.empty() && can_acquire_slot({}, need_clamped(wait_.front()))) {
         Request rq = std::move(wait_.front());
         wait_.pop_front();
         admit(std::move(rq));
@@ -841,26 +847,39 @@ class Server {
   // go (its session then lives in the store only).
   void persist_slot(int s, bool free) {
     Session* x = slot_[s] ? find(slot_[s]) : nullptr;
+    const bool unbind = free && buddy_.enabled() && buddy_.is_bound(s);
     if (free) {
       slot_[s] = 0;
       if (x) x->slot = -1;
     }
-    if (!x) return;
     std::vector<StateOp> v;
-    persist_ops(*x, v);
-    if (v.empty()) return;
-    Cmd c{};
-    c.op = kCmdState;
-    c.slot = s;
-    c.n_ops = (int)v.size();
-    std::copy(v.begin(), v.end(), c.ops);
-    issue(c);
+    if (x) persist_ops(*x, v);
+    if (unbind) v.push_back({kStBindSlot, s, 0, 0});
+    if (!v.empty()) {
+      Cmd c{};
+      c.op = kCmdState;
+      c.slot = (v[0].op != kStBindSlot) ? s : -1;
+      c.n_ops = (int)v.size();
+      std::copy(v.begin(), v.end(), c.ops);
+      issue(c);
+    }
+    if (free && buddy_.enabled()) buddy_.free_slot(s);
   }
   void release(uint64_t id) {
     const auto it = sess_.find(id);
     if (it == sess_.end()) return;
-    state({{kStFree, it->second.h, 0, 0}});
-    if (it->second.slot >= 0) slot_[it->second.slot] = 0;
+    std::vector<StateOp> v{{kStFree, it->second.h, 0, 0}};
+    const int s = it->second.slot;
+    bool unbind = false;
+    if (s >= 0) {
+      slot_[s] = 0;
+      if (buddy_.enabled() && buddy_.is_bound(s)) {
+        v.push_back({kStBindSlot, s, 0, 0});
+        unbind = true;
+      }
+    }
+    state(v);
+    if (unbind) buddy_.free_slot(s);
     sess_.erase(it);
   }
   // Session s's window snapshots that keep_snap no longer keeps at its history's end, dropped (not the
@@ -877,20 +896,32 @@ class Server {
   }
   // Sessions the store evicted to make room (an operation found its pool full) are gone here too.
   void forget_evicted() {
+    std::vector<StateOp> unbinds;
+    std::vector<int> unbind_slots;
     for (const int h : m_.state_evicted())
       for (auto it = sess_.begin(); it != sess_.end(); ++it)
         if (it->second.h == h) {
           std::printf("serve: session %016llx evicted to make room\n", (unsigned long long)it->first);
-          if (it->second.slot >= 0) slot_[it->second.slot] = 0;
+          const int s = it->second.slot;
+          if (s >= 0) {
+            slot_[s] = 0;
+            if (buddy_.enabled() && buddy_.is_bound(s)) {
+              unbinds.push_back({kStBindSlot, s, 0, 0});
+              unbind_slots.push_back(s);
+            }
+          }
           sess_.erase(it);
           break;
         }
+    if (!unbinds.empty()) state(unbinds);
+    for (int s : unbind_slots) buddy_.free_slot(s);
   }
   // Least recently used sessions out until the store fits the budget: spilled to the disk tier (one live
   // in a slot saved first, and the slot let go), or freed without one. Sessions in flight stay.
   void evict(uint64_t keep) {
     const bool disk = m_.state_disk_capacity() > 0;
     std::vector<StateOp> v;
+    std::vector<int> unbind_slots;
     std::vector<uint64_t> out;
     size_t bytes = m_.state_bytes();
     while (bytes > budget_) {
@@ -912,10 +943,18 @@ class Server {
         continue;
       }
       v.push_back({kStFree, victim->second.h, 0, 0});
-      if (victim->second.slot >= 0) slot_[victim->second.slot] = 0;
+      if (victim->second.slot >= 0) {
+        const int vs = victim->second.slot;
+        slot_[vs] = 0;
+        if (buddy_.enabled() && buddy_.is_bound(vs)) {
+          v.push_back({kStBindSlot, vs, 0, 0});
+          unbind_slots.push_back(vs);
+        }
+      }
       sess_.erase(victim);
     }
     if (!v.empty()) state(v);
+    for (int vs : unbind_slots) buddy_.free_slot(vs);
     forget_evicted();  // dropped from the disk tier to make room
   }
   // A request's session (or a fork's base) that was spilled comes back to the store before its plan
@@ -1029,7 +1068,18 @@ class Server {
     if (flying_.count(rq.h.session_id)) return held_.push_back(std::move(rq));
     const auto it = sess_.find(rq.h.session_id);
     const int need = need_clamped(rq);
-    if ((it == sess_.end() || it->second.slot < 0 || !fits(it->second.slot, need)) && pick_slot({}, need) < 0)
+    if (buddy_.enabled() && buddy_.span_for(need, m_.unit_ctx()) > buddy_.nunits()) {
+      done(rq, fe::kContext, 0, 0, now_s(), 0, "request context exceeds kv-units pool");
+      return Io::forget(rq);
+    }
+    const int ex_slot = (it != sess_.end()) ? it->second.slot : -1;
+    const bool reuse_live = ex_slot >= 0 && fits(ex_slot, need);
+    // Starvation guard: when a large-span (>= 8 units) request is waiting at the head of wait_,
+    // do not let newly arriving non-live requests cut in front and pin units indefinitely.
+    if (!reuse_live && !wait_.empty() && buddy_.enabled() &&
+        buddy_.span_for(need_clamped(wait_.front()), m_.unit_ctx()) >= 8)
+      return wait_.push_back(std::move(rq));
+    if (!reuse_live && !can_acquire_slot({}, need, ex_slot))
       return wait_.push_back(std::move(rq));
     start(std::move(rq));
   }
@@ -1089,11 +1139,52 @@ class Server {
       if (did_persist) forget_evicted();
     }
 
+    BuddyPool trial_buddy = buddy_;
+    std::vector<std::vector<int>> cand_victims;
+    std::vector<int> cand_unit, cand_span;
     std::vector<Cand> cands;
     std::deque<Request> skipped;
     std::set<uint64_t> seen_sid;
+    std::set<uint64_t> seen_base;
     std::vector<char> used_slot(slot_.size(), 0);
-    auto pick_free = [&](int need) -> int {
+    std::vector<char> trial_freed(slot_.size(), 0);
+    auto pick_free = [&](int need, int& out_u, int& out_sp, std::vector<int>& out_v) -> int {
+      out_u = -1;
+      out_sp = 0;
+      out_v.clear();
+      if (trial_buddy.enabled()) {
+        const int sp = trial_buddy.span_for(need, m_.unit_ctx());
+        auto can_ev = [&](int s) -> bool {
+          if (used_slot[s] || own_res[s]) return false;
+          if (!slot_[s]) return true;
+          if (flying_.count(slot_[s]) || ref_src_slot[s]) return false;
+          return true;
+        };
+        auto lru_of = [&](int s) -> uint64_t {
+          if (!slot_[s]) return 0;
+          const auto it = sess_.find(slot_[s]);
+          return it == sess_.end() ? 0 : it->second.used;
+        };
+        const BuddyPool saved_buddy = trial_buddy;
+        int u = trial_buddy.plan_alloc(sp, can_ev, lru_of, out_v);
+        if (u < 0) return -1;
+        for (int vs : out_v) trial_buddy.free_slot(vs);
+        int ls = trial_buddy.pick_logical_slot(can_ev, lru_of);
+        if (ls < 0) {
+          trial_buddy = saved_buddy;
+          out_v.clear();
+          return -1;
+        }
+        if (trial_buddy.is_bound(ls)) {
+          if (std::find(out_v.begin(), out_v.end(), ls) == out_v.end()) out_v.push_back(ls);
+          trial_buddy.free_slot(ls);
+        }
+        for (int vs : out_v) trial_freed[vs] = 1;
+        trial_buddy.bind(ls, u, sp);
+        out_u = u;
+        out_sp = sp;
+        return ls;
+      }
       const int ns = (int)slot_.size();
       const int big = m_.slot_ctx(0);
       for (int pass = 0; pass < 2; ++pass)
@@ -1140,18 +1231,19 @@ class Server {
       uint64_t src_id = 0;
       bool is_existing = false, src_live = false;
       Plan pl{};
-      int s = -1;
+      int s = -1, cu = -1, csp = 0;
+      std::vector<int> cv;
       if (ok) {
         Session* ex = find(h.session_id);
         Session* src = ex ? ex : (h.base_session_id ? find(h.base_session_id) : nullptr);
         if (ex) {
           is_existing = true;
-          if (!bp_warm || n > kBatchWarmMaxCtx || m_.state_info(ex->h).on_disk) {
+          if (!bp_warm || n > kBatchWarmMaxCtx || m_.state_info(ex->h).on_disk || seen_base.count(h.session_id)) {
             ok = false;
           } else if (ex->slot >= 0 && !fits(ex->slot, need)) {
             ok = false;
           } else {
-            src_live = (ex->slot >= 0 && !used_slot[ex->slot]);
+            src_live = (ex->slot >= 0 && !used_slot[ex->slot] && !trial_freed[ex->slot]);
             const int p = std::min(lcp(ex->hist, rq.prompt), n - 1);
             pl = choose(*ex, src_live, p, n);
             const int new_len = n - pl.q;
@@ -1161,7 +1253,7 @@ class Server {
               ok = false;
             } else {
               src_id = h.session_id;
-              s = src_live ? ex->slot : pick_free(need);
+              s = src_live ? ex->slot : pick_free(need, cu, csp, cv);
               if (s < 0) ok = false;
             }
           }
@@ -1176,7 +1268,8 @@ class Server {
               if (fpl.how != kCold) {
                 const int new_len = n - fpl.q;
                 const bool ced_ok = o_.ced && bp_packed && new_len >= kReplay && new_len <= bp_max_len;
-                if (bp_warm && n <= kBatchWarmMaxCtx && !flying_.count(h.base_session_id) && fpl.q > 0 &&
+                if (bp_warm && n <= kBatchWarmMaxCtx && !flying_.count(h.base_session_id) &&
+                    !seen_sid.count(h.base_session_id) && fpl.q > 0 &&
                     new_len >= 1 && new_len <= max_tok && (plan_dec_ok(*src, fpl) || ced_ok)) {
                   pl = fpl;
                   src_id = h.base_session_id;
@@ -1191,7 +1284,7 @@ class Server {
             if (n > max_tok || n >= o_.snap_every) ok = false;
           }
           if (ok) {
-            s = pick_free(need);
+            s = pick_free(need, cu, csp, cv);
             if (s < 0) ok = false;
           }
         }
@@ -1202,7 +1295,11 @@ class Server {
       }
       used_slot[s] = 1;
       seen_sid.insert(h.session_id);
+      if (src_id && !is_existing) seen_base.insert(src_id);
       cands.push_back(Cand{std::move(rq), s, need, src_id, is_existing, src_live, pl});
+      cand_unit.push_back(cu);
+      cand_span.push_back(csp);
+      cand_victims.push_back(std::move(cv));
     }
     if ((int)cands.size() < min_n) {
       for (auto it = cands.rbegin(); it != cands.rend(); ++it) ready_.push_front(std::move(it->rq));
@@ -1241,6 +1338,14 @@ class Server {
       flying_.insert(h.session_id);
 
       const int s = cands[k].slot;
+      if (buddy_.enabled() && cand_span[k] > 0) {
+        for (int vs : cand_victims[k]) {
+          if (slot_[vs] || buddy_.is_bound(vs)) persist_slot(vs, true);
+        }
+        if (slot_[s] || buddy_.is_bound(s)) persist_slot(s, true);
+        buddy_.bind(s, cand_unit[k], cand_span[k]);
+        state({{kStBindSlot, s, cand_unit[k], cand_span[k]}});
+      }
       const int n = (int)f.rq.prompt.size();
       const Plan pl = cands[k].pl;
       const int q = pl.q;
@@ -1292,7 +1397,7 @@ class Server {
       Cmd c{};
       c.op = kCmdTokens;
       c.slot = s;
-      c.pos0 = copy_on ? 0 : std::max(0, q - 3);
+      c.pos0 = (copy_on || cand_span[k] > 0) ? 0 : std::max(0, q - 3);
       if (delta_on && q > 3) {
         const std::vector<int32_t>& hh = m_.history(s);
         const int lim = std::min<int>((int)hh.size(), std::max(0, q - 3));
@@ -1557,7 +1662,8 @@ class Server {
       if (!flying_.count(src_id) && fits(src->slot, need)) s = src->slot;
       else persist_slot(src->slot, false);
     }
-    if (s < 0) s = pick_slot(keep, need);
+    const bool fresh_bind = (s < 0);
+    if (s < 0) s = acquire_slot(keep, need);
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
     const bool src_live = src && src->slot == s;
     int p = src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
@@ -1660,7 +1766,7 @@ class Server {
       c.slot = s;
       // copy drafts (server/copy.h): every rank's matcher reads the whole prompt, so it goes from position 0
       static const bool copy_on = CopyKnobs::get().on && m_.spec_copy();
-      c.pos0 = copy_on ? 0 : std::max(0, q - 3);
+      c.pos0 = (copy_on || (fresh_bind && buddy_.enabled())) ? 0 : std::max(0, q - 3);
       // copy drafts (DSGB10_COPY_DELTA): every rank's history of the slot is this rank's (the same commands and steps); what
       // it holds of the prompt already is not sent again: from the first token that differs, at most q - 3 (the start
       // without copy drafts). A slot that held another sequence gets the whole prompt.
@@ -1876,8 +1982,92 @@ class Server {
     }
     return -1;
   }
+  bool can_acquire_slot(const std::set<uint64_t>& keep, int need, int extra_free_slot = -1) const {
+    if (!buddy_.enabled()) return pick_slot(keep, need) >= 0;
+    const int sp = buddy_.span_for(need, m_.unit_ctx());
+    std::vector<int> victims;
+    auto can_idle = [&](int s) -> bool {
+      if (s == extra_free_slot) return true;
+      if (!slot_[s]) return true;
+      return !flying_.count(slot_[s]) && !keep.count(slot_[s]);
+    };
+    auto lru_idle = [&](int s) -> uint64_t {
+      if (s == extra_free_slot || !slot_[s]) return 0;
+      const auto it = sess_.find(slot_[s]);
+      return it == sess_.end() ? 0 : it->second.used;
+    };
+    if (buddy_.plan_alloc(sp, can_idle, lru_idle, victims) >= 0) {
+      if (!victims.empty() || buddy_.pick_logical_slot(can_idle, lru_idle) >= 0) return true;
+    }
+    if (o_.slice <= 0) return false;
+    // Time-slicing fallback: paused flights in rot_ (not in keep) are also evictable.
+    auto rot_rank = [&](uint64_t sid) -> uint64_t {
+      for (size_t i = 0; i < rot_.size(); ++i)
+        if (rot_[i].rq.h.session_id == sid) return (uint64_t)(rot_.size() - i);  // back of rot_ has smallest key
+      return 0;
+    };
+    auto can_slice = [&](int s) -> bool {
+      if (can_idle(s)) return true;
+      const uint64_t sid = slot_[s];
+      return sid != 0 && !keep.count(sid) && rot_rank(sid) > 0;
+    };
+    auto lru_slice = [&](int s) -> uint64_t {
+      if (can_idle(s)) return lru_idle(s);
+      return (1ULL << 62) + rot_rank(slot_[s]);  // prefer evicting idle before paused rot_
+    };
+    if (buddy_.plan_alloc(sp, can_slice, lru_slice, victims) >= 0) {
+      if (!victims.empty() || buddy_.pick_logical_slot(can_slice, lru_slice) >= 0) return true;
+    }
+    return false;
+  }
+
+  int acquire_slot(const std::set<uint64_t>& keep, int need) {
+    if (!buddy_.enabled()) return pick_slot(keep, need);
+    const int sp = buddy_.span_for(need, m_.unit_ctx());
+    std::vector<int> victims;
+    auto can_idle = [&](int s) -> bool {
+      if (!slot_[s]) return true;
+      return !flying_.count(slot_[s]) && !keep.count(slot_[s]);
+    };
+    auto lru_idle = [&](int s) -> uint64_t {
+      if (!slot_[s]) return 0;
+      const auto it = sess_.find(slot_[s]);
+      return it == sess_.end() ? 0 : it->second.used;
+    };
+    int u = buddy_.plan_alloc(sp, can_idle, lru_idle, victims);
+    bool used_slice = false;
+    auto rot_rank = [&](uint64_t sid) -> uint64_t {
+      for (size_t i = 0; i < rot_.size(); ++i)
+        if (rot_[i].rq.h.session_id == sid) return (uint64_t)(rot_.size() - i);
+      return 0;
+    };
+    auto can_slice = [&](int s) -> bool {
+      if (can_idle(s)) return true;
+      const uint64_t sid = slot_[s];
+      return sid != 0 && !keep.count(sid) && rot_rank(sid) > 0;
+    };
+    auto lru_slice = [&](int s) -> uint64_t {
+      if (can_idle(s)) return lru_idle(s);
+      return (1ULL << 62) + rot_rank(slot_[s]);
+    };
+    if (u < 0 && o_.slice > 0) {
+      u = buddy_.plan_alloc(sp, can_slice, lru_slice, victims);
+      used_slice = true;
+    }
+    if (u < 0) return -1;
+    for (int vs : victims) persist_slot(vs, true);
+    int s = used_slice ? buddy_.pick_logical_slot(can_slice, lru_slice)
+                       : buddy_.pick_logical_slot(can_idle, lru_idle);
+    if (s < 0 && o_.slice > 0) s = buddy_.pick_logical_slot(can_slice, lru_slice);
+    if (s < 0) return -1;
+    if (slot_[s] || buddy_.is_bound(s)) persist_slot(s, true);
+    buddy_.bind(s, u, sp);
+    state({{kStBindSlot, s, u, sp}});
+    return s;
+  }
+
   // whether a submit that waits may pause the requests decoding: it can have a slot
-  bool admissible() const { return o_.slice > 0 || pick_slot({}) >= 0; }
+  bool admissible() const { return o_.slice > 0 || can_acquire_slot({}, 1); }
 
   static constexpr uint32_t kPaused = ~0u, kTurn = ~0u - 1;  // a run's ends that are not the request's
 
@@ -1903,7 +2093,7 @@ class Server {
       const auto it = sess_.find(f.rq.h.session_id);
       const int need = need_clamped(f.rq);
       const bool live = it != sess_.end() && it->second.slot >= 0 && fits(it->second.slot, need);
-      if (!live && pick_slot(keep, need) < 0) {
+      if (!live && !can_acquire_slot(keep, need)) {
         later.push_back(std::move(f));
         continue;
       }
@@ -2251,6 +2441,7 @@ class Server {
   const size_t budget_;  // the store's bytes kept between requests (the rest: room for the next one)
   std::map<uint64_t, Session> sess_;
   std::vector<uint64_t> slot_;  // the session whose working state each slot holds (0: none)
+  BuddyPool buddy_;             // dynamic contiguous KV unit allocator (--kv-units > 0)
   std::deque<Flight> rot_;      // requests between their first token and their end, in turn
   std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;
                                              // those waiting for a slot

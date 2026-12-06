@@ -286,4 +286,7 @@ void mul_bf16(const bf16* a, const bf16* b, float* out, int n, cudaStream_t s);
 // Spin until *flag == *seq (flag: host memory written by another agent, e.g. the Engram store's worker).
 void wait_seq(const uint64_t* flag, const uint64_t* seq, cudaStream_t s);
 
+// Clear per-unit repetition ring (g_rep_init) and DSML/think guard lanes for units [u, u + span).
+void reset_unit_state(int u, int span, int32_t* dsml_state, cudaStream_t s);
+
 }  // namespace model::ops

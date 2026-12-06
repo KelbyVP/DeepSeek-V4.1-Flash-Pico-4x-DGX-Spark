@@ -207,18 +207,34 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   const int R = kMaxRows;
   if (opt.slots < 1 || opt.slots > kMaxSlots) die("model: %d session slots (1..%d)", opt.slots, kMaxSlots);
   nslots = opt.slots;
-  // big slots (Options::big_slots): kUnitMul units each, the small ones one unit of max_ctx / kUnitMul
-  const int nbig = opt.big_slots > 0 && opt.big_slots < nslots ? opt.big_slots : nslots;
-  const int mul = nbig < nslots ? kUnitMul : 1;
-  if (mul > 1 && opt.max_ctx % (2 * kUnitMul)) die("model: --max-ctx %d with big slots: a multiple of %d", opt.max_ctx, 2 * kUnitMul);
-  const int unit_ctx = opt.max_ctx / mul;
-  nunits = 0;
-  for (int s = 0; s < nslots; ++s) {
-    unit_of[s] = nunits;
-    slot_ctx_[s] = s < nbig ? opt.max_ctx : unit_ctx;
-    nunits += s < nbig ? mul : 1;
+  int unit_ctx = opt.max_ctx;
+  if (opt.kv_units < 0) die("model: --kv-units %d must be non-negative", opt.kv_units);
+  if (opt.kv_units > 0) {
+    if (opt.big_slots > 0) die("model: --kv-units and --big-slots are mutually exclusive");
+    if (opt.max_ctx % (2 * kUnitMul)) die("model: --max-ctx %d with --kv-units: a multiple of %d", opt.max_ctx, 2 * kUnitMul);
+    if (opt.kv_units < kUnitMul || opt.kv_units > kMaxUnits)
+      die("model: --kv-units %d must be in [%d, %d]", opt.kv_units, kUnitMul, kMaxUnits);
+    unit_ctx = opt.max_ctx / kUnitMul;
+    nunits = opt.kv_units;
+    for (int s = 0; s < nslots; ++s) unit_of[s] = -1, slot_ctx_[s] = 0, slot_span_[s] = 0;
+    unit_of[0] = 0;
+    slot_ctx_[0] = unit_ctx;
+    slot_span_[0] = 1;
+  } else {
+    // big slots (Options::big_slots): kUnitMul units each, the small ones one unit of max_ctx / kUnitMul
+    const int nbig = opt.big_slots > 0 && opt.big_slots < nslots ? opt.big_slots : nslots;
+    const int mul = nbig < nslots ? kUnitMul : 1;
+    if (mul > 1 && opt.max_ctx % (2 * kUnitMul)) die("model: --max-ctx %d with big slots: a multiple of %d", opt.max_ctx, 2 * kUnitMul);
+    unit_ctx = opt.max_ctx / mul;
+    nunits = 0;
+    for (int s = 0; s < nslots; ++s) {
+      unit_of[s] = nunits;
+      slot_ctx_[s] = s < nbig ? opt.max_ctx : unit_ctx;
+      nunits += s < nbig ? mul : 1;
+    }
+    if (nunits > kMaxUnits) die("model: %d session units (at most %d)", nunits, kMaxUnits);
   }
-  if (nunits > kMaxUnits) die("model: %d session units (at most %d)", nunits, kMaxUnits);
+  unit_ctx_ = unit_ctx;
   // per-layer window rings, and the kv sources' caches, keys and carries: one of each per unit
   for (int L = 0; L < kLayers; ++L) {
     ring_kv0[L] = dalloc<uint8_t>(nunits * kRingKvBytes);
@@ -234,9 +250,14 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     k.carry_kv = dalloc<float>(nunits * KvSrc::kCarryStride);
     k.carry_sc = dalloc<float>(nunits * KvSrc::kCarryStride);
   }
-  if (rank == 0 && nunits != nslots)
+  if (rank == 0 && opt.kv_units > 0)
+    std::printf("model: %d logical slots sharing %d dynamic KV units of %d positions (max %d)\n", nslots, nunits,
+                unit_ctx, opt.max_ctx);
+  else if (rank == 0 && nunits != nslots) {
+    const int nbig = opt.big_slots > 0 && opt.big_slots < nslots ? opt.big_slots : nslots;
     std::printf("model: %d session slots, %d of %d positions and %d of %d (%d units)\n", nslots, nbig, opt.max_ctx,
                 nslots - nbig, unit_ctx, nunits);
+  }
   use_slot(0);
   if (const char* e = getenv("DSGB10_GATE_SEP")) {
     if (std::sscanf(e, "%d,%d,%d", &gate_sep, &gate_sep_lo, &gate_sep_hi) < 1 || gate_sep < 0 || gate_sep > 1)
@@ -638,10 +659,58 @@ size_t Model::Impl::code_head(int* raw_tiles) {
 
 // ---- session slots ----------------------------------------------------------------------------
 
+void Model::Impl::bind_slot(int s, int u, int span) {
+  if (s < 0 || s >= nslots) die("model: bind_slot %d of %d", s, nslots);
+  if (span < 0 || span > kUnitMul || (span > 0 && (span & (span - 1)) != 0))
+    die("model: bind_slot %d bad span %d", s, span);
+  const int old_u = unit_of[s], old_sp = slot_span_[s];
+  auto clear_range = [&](int base, int sp) {
+    if (base < 0 || sp <= 0) return;
+    for (int i = 0; i < sp && base + i < nunits; ++i) {
+      if (base + i == cur_unit) hist.clear();
+      else hists[base + i].clear();
+    }
+    ops::reset_unit_state(base, sp, dsml_state, st);
+  };
+  if (span == 0) {
+    if (s == cur_slot && cur_unit >= 0) {
+      hist.swap(hists[cur_unit]);
+      cur_unit = -1;
+    }
+    clear_range(old_u, old_sp);
+    unit_of[s] = -1;
+    slot_ctx_[s] = 0;
+    slot_span_[s] = 0;
+    return;
+  }
+  if (u < 0 || (u % span) != 0 || u + span > nunits)
+    die("model: bind_slot %d bad range [%d, +%d) of %d", s, u, span, nunits);
+  if (old_u >= 0 && old_sp > 0) clear_range(old_u, old_sp);
+  clear_range(u, span);
+  if (s == cur_slot) {
+    if (cur_unit >= 0 && cur_unit != u) hist.swap(hists[cur_unit]);
+    if (cur_unit != u) hist.swap(hists[u]);
+    cur_unit = u;
+    for (int L = 0; L < kLayers; ++L) ring_kv[L] = ring_kv0[L] + u * kRingKvBytes, ring_sc[L] = ring_sc0[L] + u * kRingScBytes;
+    if (loop_st.loaded)
+      for (int i = 0; i < loop::kCoreLayers; ++i)
+        loop_ring_kv[i] = loop_ring_kv0[i] + u * kRingKvBytes, loop_ring_sc[i] = loop_ring_sc0[i] + u * kRingScBytes;
+    for (int k = 0; k < kKvSlots; ++k) kvs[k] = kvs0[k].at(u);
+    spec_use_slot(u);
+  }
+  unit_of[s] = u;
+  slot_ctx_[s] = std::min(opt.max_ctx, span * unit_ctx_);
+  slot_span_[s] = span;
+}
+
 void Model::Impl::use_slot(int s) {
   if (s < 0 || s >= nslots) die("model: slot %d of %d", s, nslots);
   const int u = unit_of[s];
-  if (u != cur_unit) hist.swap(hists[cur_unit]), hist.swap(hists[u]);  // Engram's history: slot s's
+  if (u < 0 || u >= nunits) die("model: use_slot %d unbound (unit %d)", s, u);
+  if (u != cur_unit) {
+    if (cur_unit >= 0) hist.swap(hists[cur_unit]);
+    hist.swap(hists[u]);  // Engram's history: slot s's
+  }
   cur_slot = s, cur_unit = u;
   for (int L = 0; L < kLayers; ++L) ring_kv[L] = ring_kv0[L] + u * kRingKvBytes, ring_sc[L] = ring_sc0[L] + u * kRingScBytes;
   if (loop_st.loaded)
@@ -1455,7 +1524,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
   int pos_last = 0;
   for (int r = 0; r < R; ++r) {
     const bool same = r > 0 && b.sess[r] == b.sess[r - 1];  // the session of the row before
-    bool ok = b.slot[r] >= 0 && b.slot[r] < nslots && b.pos[r] >= 0 && b.pos[r] < slot_ctx_[b.slot[r]];
+    bool ok = b.slot[r] >= 0 && b.slot[r] < nslots && unit_of[b.slot[r]] >= 0 && b.pos[r] >= 0 && b.pos[r] < slot_ctx_[b.slot[r]];
     if (r > 0 && !same) ok &= b.sess[r] == b.sess[r - 1] + 1;
     if (same) ok &= b.slot[r] == b.slot[r - 1] && b.pos[r] == b.pos[r - 1] + 1;
     int run = 1;  // the session's rows so far: at most kMaxSessRows (config.h: attn's race past it)
@@ -1551,7 +1620,11 @@ void Model::Impl::engram_late_rows(int R, const int32_t* tok, const int32_t* pos
   if (R < 1 || R > kMaxRows) die("model: engram_late_rows(%d)", R);
   if (n_steps >= 2) wait_done(n_steps - 2);  // the step before it has read the Engram buffers
   int32_t u[kMaxRows];  // the server's slots -> units
-  for (int r = 0; r < R; ++r) u[r] = unit_of[slot[r]];
+  for (int r = 0; r < R; ++r) {
+    if (slot[r] < 0 || slot[r] >= nslots || unit_of[slot[r]] < 0)
+      die("model: engram_late_rows row %d unbound slot %d", r, slot[r]);
+    u[r] = unit_of[slot[r]];
+  }
   engram_rows(R, tok, pos, u, late.seq, engram_pad_rows(R, 0));  // wide64: the bucket's rows
   late.on = false;
 }
@@ -1984,6 +2057,9 @@ void Model::use_slot(int s) { d_->use_slot(s); }
 int Model::slot() const { return d_->cur_slot; }
 int Model::slots() const { return d_->nslots; }
 int Model::slot_ctx(int s) const { return d_->slot_ctx_[s]; }
+void Model::bind_slot(int s, int unit, int span) { d_->bind_slot(s, unit, span); }
+int Model::kv_units() const { return d_->opt.kv_units; }
+int Model::unit_ctx() const { return d_->unit_ctx_; }
 void Model::set_engram(const engram::HashMap* map, engram::Store* store) {
   d_->emap = map;
   d_->store = store;

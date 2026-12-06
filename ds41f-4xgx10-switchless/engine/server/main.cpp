@@ -294,6 +294,7 @@ struct Args {
   int snap_every = 1024, small_rows = 8;
   int slots = 1, slot = 0;
   int big_slots = 0;  // --big-slots B: slots [0, B) hold --max-ctx, the others --max-ctx / 8 (model::Options::big_slots)  // session slots (model::Options::slots); the golden modes' slot
+  int kv_units = 0;   // --kv-units U: dynamic buddy KV pool of U units (model::Options::kv_units)
   int bgraph_bodies = 0;      // DIAGNOSTICS (spec.cu, the batch graph): switch bodies to capture (0: kMaxRows)
   bool bgraph_noif = false;   // DIAGNOSTICS: the entries' accepts without if nodes
   bool bgraph_check = false;  // DIAGNOSTICS (B3 phase 2a): the one-session draft of every entry after the batch
@@ -386,6 +387,14 @@ Args parse(int argc, char** argv) {
     else if (s == "--snap-every") a.snap_every = std::atoi(val().c_str());
     else if (s == "--slots") a.slots = std::atoi(val().c_str());
     else if (s == "--big-slots") a.big_slots = std::atoi(val().c_str());
+    else if (s == "--kv-units") {
+      const std::string vs = val();
+      char* ep = nullptr;
+      const long v = std::strtol(vs.c_str(), &ep, 10);
+      if (vs.empty() || !ep || *ep != '\0' || v < 1 || v > model::kMaxUnits)
+        die("bad --kv-units '%s' (expected integer in [1, %d])", vs.c_str(), model::kMaxUnits);
+      a.kv_units = (int)v;
+    }
     else if (s == "--bgraph-bodies") a.bgraph_bodies = std::atoi(val().c_str());
     else if (s == "--bgraph-noif") a.bgraph_noif = true;
     else if (s == "--bgraph-check") a.bgraph_check = true;
@@ -597,6 +606,7 @@ int main(int argc, char** argv) {
   mo.tree_probe = !a.tree_probe.empty();
   mo.slots = a.slots;
   mo.big_slots = a.big_slots;
+  mo.kv_units = a.kv_units;
   mo.bgraph_bodies = a.bgraph_bodies, mo.bgraph_noif = a.bgraph_noif, mo.bgraph_check = a.bgraph_check;
   mo.l2pf = !a.no_l2pf;
   model::Model m(a.rank, mo);

@@ -155,7 +155,11 @@ struct Model::Impl {
   detail::KvSrc kvs0[kKvSlots];
   int nslots = 1, cur_slot = 0;  // logical slots (the server's), the current one
   int nunits = 1, cur_unit = 0;  // physical units (config.h kUnitMul): what slot tables and strides index
-  int unit_of[kMaxSlots] = {}, slot_ctx_[kMaxSlots] = {};
+  int unit_ctx_ = 0;
+  int unit_of[kMaxSlots] = {}, slot_ctx_[kMaxSlots] = {}, slot_span_[kMaxSlots] = {};
+  // Bind logical slot s to contiguous power-of-2 physical units [u, u + span) (span == 0 unbinds,
+  // setting unit_of[s] = -1). Must be called between steps (not while a CUDA graph is in flight).
+  void bind_slot(int s, int u, int span);
   static constexpr uint32_t kEngramGoldenFlags = kFlagInject | kFlagInjectSub | kFlagLogits | kFlagDump;
   static int engram_pad_rows(int R, uint32_t flags) {
     return ops::engram_pad_rows(R, (flags & kEngramGoldenFlags) != 0);

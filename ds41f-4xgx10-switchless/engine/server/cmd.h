@@ -41,6 +41,7 @@ enum : int32_t {
   kStSpill,        // state_spill(h)
   kStUnspill,      // state_unspill(h)
   kStKeep,         // state_keep(gen): a planned stop's kept sessions (gen = a | b << 32)
+  kStBindSlot,     // bind_slot(h=slot, a=base_unit, b=span_units; b==0 unbinds)
 };
 struct StateOp {
   int32_t op = 0, h = -1, a = 0, b = 0;

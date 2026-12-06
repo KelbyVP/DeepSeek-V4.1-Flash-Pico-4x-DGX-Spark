@@ -91,6 +91,7 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStSpill: m.state_spill(o.h); break;
     case kStUnspill: m.state_unspill(o.h); break;
     case kStKeep: m.state_keep((uint64_t)(uint32_t)o.a | (uint64_t)(uint32_t)o.b << 32); break;
+    case kStBindSlot: m.bind_slot(o.h, o.a, o.b); break;
     default: die("state: unknown operation %d", o.op);
   }
 }
@@ -99,6 +100,7 @@ void apply_ops(model::Model& m, const Cmd& c) {
   if (c.slot >= 0) m.use_slot(c.slot);
   std::vector<int> pin;
   for (int i = 0; i < c.n_ops; ++i) {
+    if (c.ops[i].op == kStBindSlot) continue;
     pin.push_back(c.ops[i].h);
     if (c.ops[i].op == kStCopySnaps) pin.push_back(c.ops[i].a);
   }
