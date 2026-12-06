@@ -1400,13 +1400,19 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
         if (need_idx) {
           static_assert(kSpecLayer0 > 36, "p.keys shared between batch indexer (L<=36) and main_hidden (L>=37)");
           attn::IndexKeys ik = kvs0[kslot].keys();
-          ik.slot = p.slot_d + r0;
           ik.k_stride = kvs0[kslot].ik_stride();
           ik.sc_stride = kvs0[kslot].iksc_stride();
           const int kstr = (max_nc + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
-          const attn::IndexSel top{kIdxTopk, p.topk[0], nullptr, kIdxTopk};
-          attn::index_fused(U(p.iq), p.wpf, p.pos + r0, rope_yarn, n, ratio, ik, attn::IndexScan{}, max_nc,
-                            p.keys, kstr, nullptr, 0, top, attn::IndexSel{}, p.counters, false, st);
+          const size_t keys_cap = std::max({(size_t)kIdxBatch * kstride, (size_t)Q * kPoolBlocks * 8, (size_t)Q * dspark::kMainK});
+          const int chunk = std::max(1, (int)(keys_cap / std::max(1, kstr)));
+          for (int i0 = 0; i0 < n; i0 += chunk) {
+            const int m = std::min(chunk, n - i0);
+            ik.slot = p.slot_d + r0 + i0;
+            const attn::IndexSel top{kIdxTopk, p.topk[0] + (size_t)i0 * kIdxTopk, nullptr, kIdxTopk};
+            attn::index_fused(U(p.iq) + (size_t)i0 * kIdxQ, p.wpf + (size_t)i0 * kIdxHeads,
+                              p.pos + r0 + i0, rope_yarn, m, ratio, ik, attn::IndexScan{}, max_nc,
+                              p.keys, kstr, nullptr, 0, top, attn::IndexSel{}, p.counters, false, st);
+          }
         } else if (max_nc <= kIdxTopk && kv_src(L)) {
           const size_t tot = (size_t)n * kmax;
           k_fill_batch_topk<<<(unsigned)((tot + 255) / 256), 256, 0, st>>>(p.topk[0], p.pos + r0, n, ratio, kmax);
@@ -1472,13 +1478,38 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
       ops::round_bf16(p.wpf, (size_t)n * kIdxHeads, st);
       const int kslot = kv_slot(kv_source(L));
       attn::IndexKeys ik = kvs0[kslot].keys();
-      ik.slot = p.slot_d + r0;
       ik.k_stride = kvs0[kslot].ik_stride();
       ik.sc_stride = kvs0[kslot].iksc_stride();
-      const int kstr = (max_nc + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
-      const attn::IndexSel top{kIdxTopk, p.topk_mine, nullptr, kIdxTopk};
-      attn::index_fused(U(p.iq), p.wpf, p.pos + r0, rope_yarn, n, ratio, ik, attn::IndexScan{}, max_nc,
-                        p.keys, kstr, nullptr, 0, top, attn::IndexSel{}, p.counters, false, st);
+      const bool use_pool = reindex(L) && max_end > kPoolBlocks * 8;
+      const bool make_pool = (L == 20) && max_end > kPoolBlocks * 8;
+      if (use_pool) {
+        attn::IndexScan sc;
+        sc.blocks = p.pool;
+        sc.nblocks = kPoolBlocks;
+        ik.slot = p.slot_d + r0;
+        const attn::IndexSel top{kIdxTopk, p.topk_mine, nullptr, kIdxTopk};
+        attn::index_fused(U(p.iq), p.wpf, p.pos + r0, rope_yarn, n, ratio, ik, sc, kPoolBlocks * 8,
+                          p.keys, kPoolBlocks * 8, nullptr, 0, top, attn::IndexSel{}, p.counters, false, st);
+      } else {
+        const int kstr = (max_nc + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
+        const int bstr = (kstr + 7) / 8;
+        const size_t keys_cap = std::max({(size_t)kIdxBatch * kstride, (size_t)Q * kPoolBlocks * 8, (size_t)Q * dspark::kMainK});
+        const size_t bkeys_cap = (size_t)kIdxBatch * kstride / 8;
+        int chunk = std::max(1, (int)(keys_cap / std::max(1, kstr)));
+        if (make_pool) chunk = std::min(chunk, std::max(1, (int)(bkeys_cap / std::max(1, bstr))));
+        for (int i0 = 0; i0 < n; i0 += chunk) {
+          const int m = std::min(chunk, n - i0);
+          ik.slot = p.slot_d + r0 + i0;
+          const attn::IndexSel top{kIdxTopk, p.topk_mine + (size_t)i0 * kIdxTopk, nullptr, kIdxTopk};
+          const attn::IndexSel ps = make_pool
+              ? attn::IndexSel{kPoolBlocks, p.pool + (size_t)i0 * kPoolBlocks, nullptr, kPoolBlocks}
+              : attn::IndexSel{};
+          attn::index_fused(U(p.iq) + (size_t)i0 * kIdxQ, p.wpf + (size_t)i0 * kIdxHeads,
+                            p.pos + r0 + i0, rope_yarn, m, ratio, ik, attn::IndexScan{}, max_nc,
+                            p.keys, kstr, make_pool ? p.bkeys : nullptr, make_pool ? bstr : 0,
+                            top, ps, p.counters, false, st);
+        }
+      }
     }
     comm::allgather(ch, p.topk_mine, p.topk[0], (size_t)Q * kIdxTopk * 4, st);
   };
@@ -1558,7 +1589,7 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
   for (int k = 0; k < N; ++k) {
     const int p0 = pos0 ? pos0[k] : 0;
     const int end = p0 + lens[k];
-    if (slots[k] < 0 || slots[k] >= nslots || p0 < 0 || lens[k] < (ced ? kReplay : 1) || end > kPoolBlocks * 8 ||
+    if (slots[k] < 0 || slots[k] >= nslots || unit_of[slots[k]] < 0 || p0 < 0 || lens[k] < (ced ? kReplay : 1) ||
         end >= slot_ctx_[slots[k]])
       die("model: prefill_batch entry %d: slot %d pos0 %d len %d ced %d", k, slots[k], p0, lens[k], (int)ced);
     if (p0 > 0) any_warm = true;

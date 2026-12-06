@@ -567,7 +567,7 @@ class Server {
     static const bool bp_warm = !getenv("DSGB10_BATCH_PREFILL_WARM") || atoi(getenv("DSGB10_BATCH_PREFILL_WARM")) != 0;
     const Request& rf = ready_.front();
     bool coal_ok = (int)rf.prompt.size() <= bp.first;
-    if (!coal_ok && bp_warm && (int)rf.prompt.size() <= model::kPoolBlocks * 8) {
+    if (!coal_ok && bp_warm && (int)rf.prompt.size() < o_.max_ctx) {
       const Session* s0 = find(rf.h.session_id);
       if (!s0 && rf.h.base_session_id) s0 = find(rf.h.base_session_id);
       if (s0) {
@@ -1038,7 +1038,7 @@ class Server {
   // total context <= 16384 for warm) through kCmdBatchPrefill (packed DP=4 prefill) or kCmdBatchTf.
   bool try_batch_start(int max_tok, int min_n) {
     if (reuse_exact() >= 2) return false;
-    static constexpr int kBatchWarmMaxCtx = model::kPoolBlocks * 8;  // 16384: L=20 pool holds every block (exact)
+    const int kBatchWarmMaxCtx = o_.max_ctx - 1;  // prefill_batch supports full 1M ctx via L=20 pool + reindex
     static const bool bp_warm = !getenv("DSGB10_BATCH_PREFILL_WARM") || atoi(getenv("DSGB10_BATCH_PREFILL_WARM")) != 0;
     const int cap_n = std::min<int>((int)slot_.size(), model::ops::kMaxSess);
     struct Cand {
@@ -1331,7 +1331,7 @@ class Server {
       min_len = std::min(min_len, e[k].max_new);
       if (o_.ced && e[k].max_new >= kReplay) ++n_ced_need;
     }
-    const int eff_min_tok = n_warm > 0 ? std::min(bp_min_tok, 256) : bp_min_tok;
+    const int eff_min_tok = n_warm > 0 ? std::min(bp_min_tok, 64) : bp_min_tok;
     const bool use_packed = bp_packed && N >= 2 && (n_warm > 0 || min_len >= 4) &&
                             (total_tok >= eff_min_tok || n_ced_need > 0) && max_len <= bp_max_len;
 
@@ -2081,7 +2081,9 @@ class Server {
       // ends, which frees one (its session no longer in flight)
       const bool ends = stop_id(f, t) || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
       if (early && ends) end_now(f, stop_id(f, t) ? fe::kStop : fe::kLength);  // the reasons the run's end gives it
-      if (!(ctl_hi & kCtlPauseHi) && (io_.submit_waiting() || !wait_.empty()) && (ends || gone > 0 || admissible()))
+      static const double batch_min_s = getenv("DSGB10_BATCH_MIN_MS") ? 1e-3 * atof(getenv("DSGB10_BATCH_MIN_MS")) : 0.0;
+      const bool min_ok = (n < 16) || batch_min_s <= 0.0 || (now_s() - t_dec >= batch_min_s) || (gone >= std::max(4, n / 4));
+      if (!(ctl_hi & kCtlPauseHi) && min_ok && (io_.submit_waiting() || !wait_.empty()) && (ends || gone > 0 || admissible()))
         m_.set_ctl(ctl, ctl_hi |= kCtlPauseHi);
     };
     std::vector<BatchEnd> end(n);
