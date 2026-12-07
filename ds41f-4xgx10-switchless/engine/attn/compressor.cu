@@ -28,6 +28,16 @@ __global__ void carry_kernel(const float* kv, const float* score, const int* pos
   carry_row(r, kv, score, pos, carry_at(carry, r));
 }
 
+// Multi-session wide step: keep only the last 16 rows of each contiguous session run so no two CTAs race on pos & 15.
+__global__ void carry_slots_kernel(const float* kv, const float* score, const int* pos, int rows, CompressorCarry carry,
+                                   const int* nrows, int row_base) {
+  const int active = nrows ? min(rows, *nrows - row_base) : rows;
+  const int r = blockIdx.x;
+  if (r >= active) return;
+  if (r + 16 < active && same_session(carry.slot, r, r + 16)) return;
+  carry_row(r, kv, score, pos, carry_at(carry, r));
+}
+
 }  // namespace
 
 void compressor_project(const uint16_t* x, const CompressorWeights& w, float* kv, float* score, int rows,
@@ -38,8 +48,6 @@ void compressor_project(const uint16_t* x, const CompressorWeights& w, float* kv
 void compressor_emit(const float* kv, const float* score, const int* pos, int rows, const CompressorWeights& w,
                      CompressorCarry carry, const float2* table, Compressed ckv, IndexKeys ik,
                      uint16_t* debug_latent, int debug_base, cudaStream_t s, const int* nrows, int row_base) {
-  // the carry keeps a call's last 16 rows, so with session slots every row (no two rows of a session on one slot)
-  if (carry.slot && rows > 16) die("compressor_emit: %d rows with session slots", rows);
   check_slots(carry, "compressor_emit");
   check_slots(ckv, "compressor_emit");
   check_slots(ik, "compressor_emit");
@@ -47,7 +55,11 @@ void compressor_emit(const float* kv, const float* score, const int* pos, int ro
                                    row_base);
   CUDA_CHECK(cudaGetLastError());
   if (w.ratio > 1) {
-    carry_kernel<<<rows < 16 ? rows : 16, 128, 0, s>>>(kv, score, pos, rows, carry, nrows, row_base);
+    if (carry.slot) {
+      carry_slots_kernel<<<rows, 128, 0, s>>>(kv, score, pos, rows, carry, nrows, row_base);
+    } else {
+      carry_kernel<<<rows < 16 ? rows : 16, 128, 0, s>>>(kv, score, pos, rows, carry, nrows, row_base);
+    }
     CUDA_CHECK(cudaGetLastError());
   }
 }

@@ -106,13 +106,13 @@ struct Step {
   int rows = 0;
   std::vector<int> first, hpos, hslot;
   Dev<int> pos, slot;
-  explicit Step(std::vector<Sess> s) : ss(std::move(s)) {
+  explicit Step(std::vector<Sess> s, bool allow_wide = false) : ss(std::move(s)) {
     for (const Sess& e : ss) {
       first.push_back(rows);
       for (int r = 0; r < e.rows; ++r) hpos.push_back(e.last - e.rows + 1 + r), hslot.push_back(e.slot);
       rows += e.rows;
     }
-    if (rows > attn::kMaxDecodeRows) die("slot_tests: %d rows", rows);
+    if (!allow_wide && rows > attn::kMaxDecodeRows) die("slot_tests: %d rows", rows);
     pos = Dev<int>(hpos.data(), hpos.size());
     slot = Dev<int>(hslot.data(), hslot.size());
   }
@@ -638,6 +638,10 @@ int main(int argc, char** argv) {
     test_fused(*st, 1, 3, false);
     test_fused(*st, 1, 0, true);
   }
+  // Wide compressor_emit (>16 rows): single-session 64-row copy-step (proves zero pos&15 carry race) and 5x4=20-row multi-session.
+  const Step wide_copy({{64, 12001, 2}}, true);
+  const Step wide_multi({{4, 40011, 3}, {4, 520, 0}, {4, 9002, 4}, {4, 37, 1}, {4, 12001, 2}}, true);
+  for (const Step* st : {&wide_copy, &wide_multi}) test_writes(*st);
   for (const Step* st : {&b2, &two, &two8}) {  // little or no candidate room: the selections' other paths
     test_dense(*st, 1, true, 0);
     test_dense(*st, 2, false, 1500);

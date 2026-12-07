@@ -867,18 +867,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   if (ncomp) {
     const int k = kv_slot(L);
     const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-    // the carry keeps a call's last 16 rows: wide64 steps emit in groups of kDecodeRows rows, in row order (a
-    // session split between two groups is two calls, as two steps)
-    for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
-      attn::CompressorCarry ca = step_carry(k);
-      attn::Compressed cc = step_ckv(k);
-      attn::IndexKeys ck = step_keys(k);
-      if (ca.slot) ca.slot += r0;
-      if (cc.slot) cc.slot += r0;
-      if (ck.slot) ck.slot += r0;
-      attn::compressor_emit(ckvf + (size_t)r0 * kHead, cscf + (size_t)r0 * kHead, pos_d + r0, std::min(kDecodeRows, R - r0),
-                            cw, ca, rope_yarn, cc, ck, nullptr, 0, sb, R > kDecodeRows ? &in_d->rows : nullptr, r0);
-    }
+    attn::compressor_emit(ckvf, cscf, pos_d, R, cw, step_carry(k), rope_yarn, step_ckv(k), step_keys(k), nullptr, 0,
+                          sb, R > kDecodeRows ? &in_d->rows : nullptr, 0);
     if (mh_on && ncomp == 2 && R > kDecodeRows) spec_copy_save(k, R, sb);  // copy drafts (spec.h): for the carries
   }
   const dsk::Fp8Seg qseg[2] = {{w.wqb, w.sqb, q, kQ}, {w.ix_wqb, w.ix_sqb, iqpre, kIdxQ}};

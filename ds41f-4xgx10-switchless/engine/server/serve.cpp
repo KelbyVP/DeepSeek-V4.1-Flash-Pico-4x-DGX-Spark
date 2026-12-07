@@ -562,7 +562,9 @@ class Server {
       if (n >= 1 && a > 0) return std::make_tuple(std::min(8, a), std::min(12, a), a);
       return std::make_tuple(0, 0, 0);
     }();
-    if (std::get<2>(bp_w) <= 0 || !rot_.empty() || ready_.empty()) return;
+    if (std::get<2>(bp_w) <= 0 || ready_.empty()) return;
+    const bool paused_rot = !rot_.empty();
+    if (paused_rot && (int)ready_.size() >= bp.second) return;
     if (ready_.front().h.req_id == last_req) return;
     static const bool bp_warm = !getenv("DSGB10_BATCH_PREFILL_WARM") || atoi(getenv("DSGB10_BATCH_PREFILL_WARM")) != 0;
     const Request& rf = ready_.front();
@@ -579,7 +581,7 @@ class Server {
     last_req = ready_.front().h.req_id;
     const int cap_n = std::min<int>((int)slot_.size(), model::ops::kMaxSess);
     const double t0 = now_s();
-    const double max_s = std::get<2>(bp_w) * 1e-3;
+    const double max_s = (paused_rot ? std::min(4, std::get<2>(bp_w)) : std::get<2>(bp_w)) * 1e-3;
     while ((int)ready_.size() < cap_n) {
       const double rem = max_s - (now_s() - t0);
       if (rem <= 0) break;
